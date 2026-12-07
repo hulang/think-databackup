@@ -80,9 +80,9 @@ final class DatabackupRoundTripTest extends TestCase
         $this->adminPdo()->exec("DROP DATABASE IF EXISTS `{$target}`");
         $this->adminPdo()->exec("CREATE DATABASE `{$target}` DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_general_ci");
 
-        // 选表（不压缩），跑第一批后从磁盘游标恢复续跑（游标断点续跑验证）
+        // 选表（gzip 压缩），跑第一批后从磁盘游标恢复续跑（游标断点续跑验证）
         $state = Databackup::connection('mysql')->database($source)
-            ->startBackup($selected, true, true, false, 'rt_select');
+            ->startBackup($selected, true, true, true, 'rt_select');
         $state = Databackup::connection('mysql')->database($source)->backupStep($state);
 
         $state = Databackup::loadBackupState('rt_select');
@@ -95,8 +95,12 @@ final class DatabackupRoundTripTest extends TestCase
 
         self::assertSame($selected, $manifest['tables']);
 
-        // 还原并比对选中表（一次性还原）
-        Databackup::connection('mysql')->database($target)->restore('rt_select', true, true);
+        // 分批还原 gzip 卷并比对选中表
+        $rstate = Databackup::connection('mysql')->database($target)->startRestore('rt_select', true, true);
+        while (!$rstate['done']) {
+            $rstate = Databackup::connection('mysql')->database($target)->restoreStep($rstate, 50);
+        }
+        self::assertGreaterThan(0, $rstate['inserts'], 'gzip 卷还原后 INSERT 计数应为正数');
 
         $restored = $this->tableNames($target);
         foreach ($selected as $table) {

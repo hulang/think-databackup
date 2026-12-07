@@ -80,10 +80,10 @@ class Databackup
         [$pdo, $dbName] = $this->connect();
 
         if ($tables === []) {
-            $tables = array_column((new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows()))->listTables(), 'name');
+            $tables = array_column((new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows(), $gzip))->listTables(), 'name');
         }
 
-        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows(), $gzip);
 
         try {
             return $backup->createBackup($tables, $structure, $data, $gzip, $setName);
@@ -107,10 +107,10 @@ class Databackup
         [$pdo, $dbName] = $this->connect();
 
         if ($tables === []) {
-            $tables = array_column((new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows()))->listTables(), 'name');
+            $tables = array_column((new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows(), $gzip))->listTables(), 'name');
         }
 
-        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows(), $gzip);
 
         try {
             $state = $backup->startBackup($tables, $structure, $data, $gzip, $setName);

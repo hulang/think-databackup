@@ -60,8 +60,9 @@ class Backup
      * @param string $baseDir     备份根目录（绝对路径）
      * @param int    $volumeBytes 分卷大小（字节）
      * @param int    $batchRows   每批 INSERT 行数
+     * @param bool   $gzip        是否 gzip 压缩（仅创建新卷时生效，续跑从 state 恢复）
      */
-    public function __construct(PDO $pdo, string $database, string $baseDir, int $volumeBytes, int $batchRows)
+    public function __construct(PDO $pdo, string $database, string $baseDir, int $volumeBytes, int $batchRows, bool $gzip = false)
     {
         if (!preg_match('/^[A-Za-z0-9_]+$/', $database)) {
             throw new RuntimeException('数据库名不合法: ' . $database);
@@ -72,6 +73,7 @@ class Backup
         $this->baseDir     = rtrim($baseDir, DIRECTORY_SEPARATOR);
         $this->volumeBytes = max(65536, $volumeBytes);
         $this->batchRows   = max(1, $batchRows);
+        $this->gzip        = $gzip;
     }
 
     /**
@@ -576,11 +578,16 @@ class Backup
         $path = $this->currentSetDir . DIRECTORY_SEPARATOR . $file;
 
         if ($this->gzip) {
-            $gz = gzopen($path, 'ab6');
+            // 多次 gzip 成员拼接后 gzdecode 只解出首个成员；改为整卷读入追加内容，
+            // 整卷重写为单个 gzip 成员，保证还原端 gzdecode 能取到全部语句
+            $existing = is_file($path) ? (string) file_get_contents($path) : '';
+            $prev     = $existing !== '' ? (string) @gzdecode($existing) : '';
+
+            $gz = gzopen($path, 'wb6');
             if ($gz === false) {
                 throw new RuntimeException('无法打开备份卷文件: ' . $file);
             }
-            gzwrite($gz, $sql);
+            gzwrite($gz, $prev . $sql);
             gzclose($gz);
         } else {
             $fp = fopen($path, 'ab');
