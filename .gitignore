@@ -4,3 +4,7 @@
 /.vscode/
 /*.log
 /runtime/
+/tests/_output/
+/.phpunit.cache/
+/.phpunit.result.cache
+/coverage/

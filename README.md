@@ -170,6 +170,20 @@ runtime/databackup/
     └── 003.sql.gz        # 开启 gzip 时
 ```
 
+## 测试
+
+扩展自带 PHPUnit 测试：语句拆分器纯单元测试，以及「全量备份 → 分批还原 → COUNT(*) 逐表比对」集成测试。
+
+```sh
+# 安装开发依赖（含 phpunit/phpunit）
+composer install
+
+# 运行全部测试
+vendor/bin/phpunit
+```
+
+集成测试需要本地 MySQL，连接信息可用环境变量覆盖：`DB_HOST` / `DB_PORT` / `DB_NAME` / `DB_USER` / `DB_PASS` / `DB_CHARSET`；测试会自动创建并清理 `<源库>_test` 临时库。
+
 ## 环境要求
 
 - PHP >= 8.0.2

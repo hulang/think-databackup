@@ -26,6 +26,11 @@
             "think\\databackup\\": "src/"
         }
     },
+    "autoload-dev": {
+        "psr-4": {
+            "think\\databackup\\Tests\\": "tests/"
+        }
+    },
     "extra": {
         "think": {
             "services": [
@@ -35,5 +40,8 @@
                 "databackup": "config/config.php"
             }
         }
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5"
     }
 }
