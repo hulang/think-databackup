@@ -150,7 +150,7 @@ class Restore
     }
 
     /**
-     * 还原备份集
+     * 还原备份集（一次性跑完）
      *
      * @param string $name      备份集名
      * @param bool   $structure 是否还原结构（DROP/CREATE/ALTER）
@@ -158,6 +158,36 @@ class Restore
      * @return array<string, mixed> 执行统计
      */
     public function restore(string $name, bool $structure, bool $data): array
+    {
+        $state = $this->startRestore($name, $structure, $data);
+
+        while (!$state['done']) {
+            $state = $this->stepRestore($state);
+        }
+
+        return [
+            'set'        => $name,
+            'database'   => $this->database,
+            'files'      => count($state['files']),
+            'statements' => (int) $state['statements'],
+            'inserts'    => (int) $state['inserts'],
+            'ms'         => (int) round((microtime(true) - (float) $state['started_at']) * 1000),
+        ];
+    }
+
+    // ======================================================================
+    // 分批可续跑还原
+    // ======================================================================
+
+    /**
+     * 初始化分批还原，游标落盘 state.json
+     *
+     * @param string $name      备份集名
+     * @param bool   $structure 是否还原结构
+     * @param bool   $data      是否还原数据
+     * @return array<string, mixed> 初始游标状态
+     */
+    public function startRestore(string $name, bool $structure, bool $data): array
     {
         if (!$structure && !$data) {
             throw new RuntimeException('结构与数据至少选择一项');
@@ -168,69 +198,187 @@ class Restore
 
         @set_time_limit(0);
 
-        $started    = microtime(true);
-        $files      = 0;
-        $statements = 0;
-        $inserts    = 0;
+        $files = array_map(static fn ($v) => is_array($v) ? ($v['file'] ?? '') : (string) $v, $set['files']);
+        $files = array_values(array_filter($files, static fn ($f) => $f !== ''));
 
-        foreach ($set['files'] as $vol) {
-            $path = $dir . DIRECTORY_SEPARATOR . $vol['file'];
-            $raw  = @file_get_contents($path);
+        $state = [
+            'name'        => $name,
+            'database'    => $this->database,
+            'structure'   => $structure,
+            'data'        => $data,
+            'files'       => $files,
+            'file_idx'   => 0,
+            'stmt_offset' => 0,
+            'statements' => 0,
+            'inserts'    => 0,
+            'started_at' => microtime(true),
+            'done'       => false,
+        ];
 
-            if ($raw === false) {
-                throw new RuntimeException('无法读取备份卷: ' . $vol['file']);
+        $this->persistRestoreState($dir, $state);
+
+        return $state;
+    }
+
+    /**
+     * 推进一批还原（可重复调用，凭上一次返回的 state 续跑）
+     *
+     * 每批默认执行 batch 条语句，避免单次请求耗时过长。
+     *
+     * @param array<string, mixed> $state  startRestore 或上一次 stepRestore 返回的游标
+     * @param int                 $batch   每批执行语句数
+     * @return array<string, mixed> 更新后的游标 + 进度信息
+     */
+    public function stepRestore(array $state, int $batch = 200): array
+    {
+        if ($state['done']) {
+            return $this->attachRestoreProgress($state);
+        }
+
+        $dir    = $this->setDir($state['name']);
+        $files  = array_values((array) $state['files']);
+        $idx    = min((int) $state['file_idx'], count($files) - 1);
+        $execed = 0;
+
+        while ($idx < count($files) && $execed < $batch) {
+            $file = $files[$idx];
+            $raw  = $this->readVolume($dir, $file);
+
+            $statements = self::splitStatements($raw);
+            $offset     = (int) $state['stmt_offset'];
+
+            for (; $offset < count($statements) && $execed < $batch; $offset++) {
+                $statement = $statements[$offset];
+                $kind      = self::classify($statement);
+
+                $skip = ($kind === 'ddl' && !$state['structure'])
+                    || ($kind === 'insert' && !$state['data']);
+
+                if (!$skip) {
+                    try {
+                        $this->pdo->exec($statement);
+                    } catch (PDOException $e) {
+                        throw new RuntimeException(sprintf(
+                            '还原失败 [文件 %s]：%s；语句开头：%s',
+                            $file,
+                            $e->getMessage(),
+                            mb_substr(preg_replace('/\s+/', ' ', $statement) ?? '', 0, 200)
+                        ));
+                    }
+
+                    $state['statements']++;
+                    if ($kind === 'insert') {
+                        $state['inserts']++;
+                    }
+                    $execed++;
+                }
+
+                // 游标紧跟当前语句，跳过被跳过的语句也不回退，避免重复执行 DDL/INSERT
+                $state['stmt_offset'] = $offset + 1;
             }
 
-            if (str_ends_with($vol['file'], '.gz')) {
-                $decoded = @gzdecode($raw);
-
-                if ($decoded === false) {
-                    throw new RuntimeException('备份卷解压失败: ' . $vol['file']);
-                }
-
-                $raw = $decoded;
-            }
-
-            $files++;
-
-            foreach (self::splitStatements($raw) as $statement) {
-                $kind = self::classify($statement);
-
-                if ($kind === 'ddl' && !$structure) {
-                    continue;
-                }
-
-                if ($kind === 'insert' && !$data) {
-                    continue;
-                }
-
-                try {
-                    $this->pdo->exec($statement);
-                } catch (PDOException $e) {
-                    throw new RuntimeException(sprintf(
-                        '还原失败 [文件 %s]：%s；语句开头：%s',
-                        $vol['file'],
-                        $e->getMessage(),
-                        mb_substr(preg_replace('/\s+/', ' ', $statement) ?? '', 0, 200)
-                    ));
-                }
-
-                $statements++;
-
-                if ($kind === 'insert') {
-                    $inserts++;
-                }
+            if ($offset >= count($statements)) {
+                // 当前卷处理完，切下一卷
+                $idx++;
+                $state['file_idx']    = $idx;
+                $state['stmt_offset'] = 0;
             }
         }
 
-        return [
-            'set'        => $name,
-            'database'   => $this->database,
-            'files'      => $files,
-            'statements' => $statements,
-            'inserts'    => $inserts,
-            'ms'         => (int) round((microtime(true) - $started) * 1000),
+        if ($idx >= count($files)) {
+            $state['done'] = true;
+            @unlink($dir . DIRECTORY_SEPARATOR . 'restore_state.json');
+        } else {
+            $this->persistRestoreState($dir, $state);
+        }
+
+        return $this->attachRestoreProgress($state);
+    }
+
+    /**
+     * 读取已落盘的还原游标
+     *
+     * @param string $name 备份集名
+     * @return array<string, mixed>
+     */
+    public function loadRestoreState(string $name): array
+    {
+        $file = $this->baseDir . DIRECTORY_SEPARATOR . $name . DIRECTORY_SEPARATOR . 'restore_state.json';
+
+        if (!is_file($file)) {
+            throw new RuntimeException('还原游标不存在: ' . $name);
+        }
+
+        $state = json_decode((string) file_get_contents($file), true);
+
+        if (!is_array($state)) {
+            throw new RuntimeException('还原游标损坏: ' . $name);
+        }
+
+        return $state;
+    }
+
+    /**
+     * 读取并按需解压备份卷
+     */
+    private function readVolume(string $dir, string $file): string
+    {
+        $path = $dir . DIRECTORY_SEPARATOR . $file;
+        $raw  = @file_get_contents($path);
+
+        if ($raw === false) {
+            throw new RuntimeException('无法读取备份卷: ' . $file);
+        }
+
+        if (str_ends_with($file, '.gz')) {
+            $decoded = @gzdecode($raw);
+
+            if ($decoded === false) {
+                throw new RuntimeException('备份卷解压失败: ' . $file);
+            }
+
+            $raw = $decoded;
+        }
+
+        return $raw;
+    }
+
+    /**
+     * 持久化还原游标
+     *
+     * @param array<string, mixed> $state
+     */
+    private function persistRestoreState(string $dir, array $state): void
+    {
+        file_put_contents(
+            $dir . DIRECTORY_SEPARATOR . 'restore_state.json',
+            json_encode($state, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+        );
+    }
+
+    /**
+     * 附加还原进度信息
+     *
+     * @param array<string, mixed> $state
+     * @return array<string, mixed>
+     */
+    private function attachRestoreProgress(array $state): array
+    {
+        $files = array_values((array) $state['files']);
+        $total = count($files);
+        $idx   = min((int) $state['file_idx'], $total - 1);
+
+        $state['progress'] = [
+            'now_file'     => $idx >= 0 ? $files[$idx] : '',
+            'file_idx'     => $idx,
+            'files_total'  => $total,
+            'statements'   => (int) $state['statements'],
+            'inserts'      => (int) $state['inserts'],
+            'file_percent' => $total > 0 ? min(100, (int) round($idx / $total * 100)) : 100,
+            'total_percent' => $state['done'] ? 100 : ($total > 0 ? min(99, (int) round($idx / $total * 100)) : 0),
         ];
+
+        return $state;
     }
 
     /**

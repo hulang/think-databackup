@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>think-databackup 分批备份 / 还原演示</title>
+    <!-- 测试用 CDN，正式环境请替换为本地 layui 静态资源 -->
+    <link href="//unpkg.com/layui@2.13.9/dist/css/layui.css" rel="stylesheet">
+    <style>
+        .demo-wrap { max-width: 720px; margin: 40px auto; padding: 0 16px; }
+        .demo-card { margin-bottom: 24px; }
+        .demo-log {
+            margin-top: 12px; padding: 10px 12px; background: #f7f8fa;
+            border-radius: 4px; font-size: 13px; color: #555; min-height: 64px;
+            white-space: pre-wrap; word-break: break-all;
+        }
+        .demo-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+        .demo-row .layui-input { width: 220px; }
+    </style>
+</head>
+<body>
+<div class="demo-wrap">
+    <h2>think-databackup 分批备份 / 还原演示</h2>
+    <p class="layui-text">
+        前端使用 layui 2.13.9 的 <code>element.progress(filter, percent)</code> 推进进度条，
+        AJAX 统一走 layui 自带的 <code>layui.$</code>（jQuery）。
+        本页面只是对接示例：扩展本身不提供控制器与路由，下面的接口地址由宿主项目自行实现，
+        接口入参/出参与扩展分批方法返回的 state、progress 字段保持一致。
+    </p>
+
+    <!-- ===================== 备份 ===================== -->
+    <div class="layui-card demo-card">
+        <div class="layui-card-header">分批备份</div>
+        <div class="layui-card-body">
+            <div class="demo-row">
+                <input id="bk-name" class="layui-input" placeholder="备份集名，留空自动时间戳" value="">
+                <label class="layui-form-label" style="padding: 9px 0;">选表(逗号分隔)</label>
+                <input id="bk-tables" class="layui-input" placeholder="留空表示全部表" value="">
+            </div>
+            <div class="demo-row">
+                <button id="bk-start" class="layui-btn">开始备份</button>
+                <button id="bk-stop" class="layui-btn layui-btn-primary">停止轮询</button>
+            </div>
+
+            <div class="layui-progress layui-progress-big" lay-showPercent="true" lay-filter="bk-progress">
+                <div class="layui-progress-bar" lay-percent="0%"></div>
+            </div>
+            <div id="bk-info" class="layui-text" style="margin-top:8px;">尚未开始</div>
+            <div id="bk-log" class="demo-log"></div>
+        </div>
+    </div>
+
+    <!-- ===================== 还原 ===================== -->
+    <div class="layui-card demo-card">
+        <div class="layui-card-header">分批还原</div>
+        <div class="layui-card-body">
+            <div class="demo-row">
+                <label class="layui-form-label" style="padding: 9px 0;">备份集名</label>
+                <input id="rs-name" class="layui-input" placeholder="如 manual_20261207" value="">
+            </div>
+            <div class="demo-row">
+                <button id="rs-start" class="layui-btn layui-btn-normal">开始还原</button>
+                <button id="rs-stop" class="layui-btn layui-btn-primary">停止轮询</button>
+            </div>
+
+            <div class="layui-progress layui-progress-big" lay-showPercent="true" lay-filter="rs-progress">
+                <div class="layui-progress-bar" lay-percent="0%"></div>
+            </div>
+            <div id="rs-info" class="layui-text" style="margin-top:8px;">尚未开始</div>
+            <div id="rs-log" class="demo-log"></div>
+        </div>
+    </div>
+</div>
+
+<script src="//unpkg.com/layui@2.13.9/dist/layui.js"></script>
+<script>
+layui.use(['element', '$'], function () {
+    var element = layui.element;
+    var $ = layui.$;
+
+    // ============ 接口地址：按宿主项目实际路由修改 ============
+    var API = {
+        backupStart: '/databackup/backup/start',
+        backupStep:  '/databackup/backup/step',
+        backupFinal: '/databackup/backup/finalize',
+        restoreStart:'/databackup/restore/start',
+        restoreStep: '/databackup/restore/step'
+    };
+
+    var backupTimer = null;
+    var restoreTimer = null;
+
+    function log($box, text) {
+        var time = new Date().toLocaleTimeString();
+        $box.append('[' + time + '] ' + text + '\n');
+        $box.scrollTop($box[0].scrollHeight);
+    }
+
+    // ============ 备份轮询 ============
+    $('#bk-start').on('click', function () {
+        var $log = $('#bk-log');
+        $log.text('');
+        var payload = {
+            tables: $('#bk-tables').val() ? $('#bk-tables').val().split(/[,，]/).filter(Boolean) : [],
+            structure: true,
+            data: true,
+            gzip: false,
+            name: $('#bk-name').val() || null
+        };
+
+        $.ajax({
+            url: API.backupStart,
+            type: 'POST',
+            data: JSON.stringify(payload),
+            contentType: 'application/json; charset=utf-8',
+            dataType: 'json'
+        }).done(function (res) {
+            if (res.code !== 0) { log($log, '初始化失败：' + res.msg); return; }
+            pollBackup(res.data, $log);
+        }).fail(function (xhr) {
+            log($log, '请求异常：' + xhr.status);
+        });
+    });
+
+    function pollBackup(state, $log) {
+        if (backupTimer) { clearInterval(backupTimer); backupTimer = null; }
+
+        function tick() {
+            $.ajax({
+                url: API.backupStep,
+                type: 'POST',
+                data: JSON.stringify({ state: state }),
+                contentType: 'application/json; charset=utf-8',
+                dataType: 'json'
+            }).done(function (res) {
+                if (res.code !== 0) { log($log, '步进失败：' + res.msg); stopBackup(); return; }
+                state = res.data;
+                var p = state.progress || {};
+
+                element.progress('bk-progress', (p.total_percent || 0) + '%');
+                $('#bk-info').text(
+                    '当前表：' + (p.now_table || '-') +
+                    '  ' + (p.done_rows || 0) + '/' + (p.total_rows || 0) + ' 行' +
+                    '  单表 ' + (p.table_percent || 0) + '% / 总进度 ' + (p.total_percent || 0) + '%'
+                );
+                log($log, 'step: ' + (p.now_table || '') + ' 总进度 ' + (p.total_percent || 0) + '%');
+
+                if (state.done) {
+                    stopBackup();
+                    // 收尾生成 manifest
+                    $.ajax({
+                        url: API.backupFinal,
+                        type: 'POST',
+                        data: JSON.stringify({ state: state }),
+                        contentType: 'application/json; charset=utf-8',
+                        dataType: 'json'
+                    }).done(function (f) {
+                        element.progress('bk-progress', '100%');
+                        $('#bk-info').text('备份完成，备份集：' + (f.data && f.data.name ? f.data.name : state.name));
+                        log($log, '备份完成：' + JSON.stringify(f.data || {}));
+                    });
+                }
+            }).fail(function (xhr) {
+                log($log, '步进请求异常：' + xhr.status);
+                stopBackup();
+            });
+        }
+
+        tick();
+        backupTimer = setInterval(tick, 600); // 轮询间隔，按后端批次耗时调整
+    }
+
+    function stopBackup() {
+        if (backupTimer) { clearInterval(backupTimer); backupTimer = null; }
+    }
+    $('#bk-stop').on('click', stopBackup);
+
+    // ============ 还原轮询 ============
+    $('#rs-start').on('click', function () {
+        var $log = $('#rs-log');
+        $log.text('');
+        var name = $('#rs-name').val();
+        if (!name) { layer && layer.msg('请填写备份集名'); return; }
+
+        $.ajax({
+            url: API.restoreStart,
+            type: 'POST',
+            data: JSON.stringify({ name: name, structure: true, data: true }),
+            contentType: 'application/json; charset=utf-8',
+            dataType: 'json'
+        }).done(function (res) {
+            if (res.code !== 0) { log($log, '初始化失败：' + res.msg); return; }
+            pollRestore(res.data, $log);
+        }).fail(function (xhr) {
+            log($log, '请求异常：' + xhr.status);
+        });
+    });
+
+    function pollRestore(state, $log) {
+        if (restoreTimer) { clearInterval(restoreTimer); restoreTimer = null; }
+
+        function tick() {
+            $.ajax({
+                url: API.restoreStep,
+                type: 'POST',
+                data: JSON.stringify({ state: state, batch: 200 }),
+                contentType: 'application/json; charset=utf-8',
+                dataType: 'json'
+            }).done(function (res) {
+                if (res.code !== 0) { log($log, '步进失败：' + res.msg); stopRestore(); return; }
+                state = res.data;
+                var p = state.progress || {};
+
+                element.progress('rs-progress', (p.total_percent || 0) + '%');
+                $('#rs-info').text(
+                    '当前卷：' + (p.now_file || '-') +
+                    '  语句 ' + (p.statements || 0) +
+                    '  INSERT ' + (p.inserts || 0) +
+                    '  总进度 ' + (p.total_percent || 0) + '%'
+                );
+                log($log, 'step: ' + (p.now_file || '') + ' 总进度 ' + (p.total_percent || 0) + '%');
+
+                if (state.done) {
+                    stopRestore();
+                    element.progress('rs-progress', '100%');
+                    $('#rs-info').text('还原完成');
+                    log($log, '还原完成：语句 ' + p.statements + '，INSERT ' + p.inserts);
+                }
+            }).fail(function (xhr) {
+                log($log, '步进请求异常：' + xhr.status);
+                stopRestore();
+            });
+        }
+
+        tick();
+        restoreTimer = setInterval(tick, 600);
+    }
+
+    function stopRestore() {
+        if (restoreTimer) { clearInterval(restoreTimer); restoreTimer = null; }
+    }
+    $('#rs-stop').on('click', stopRestore);
+});
+</script>
+</body>
+</html>

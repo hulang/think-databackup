@@ -11,6 +11,8 @@ ThinkPHP 8.0+ 的 MySQL 数据库备份与还原扩展。按表导出结构与�
 - gzip 压缩：备份卷可存为 `.sql.gz`，还原时自动解压
 - 备份集清单：`manifest.json` 记录库名、表清单、卷大小与备份选项
 - 安全还原：识别字符串/注释后再按分号拆语句，DDL 与 INSERT 可分别开关
+- 分批可续跑：备份/还原均按批次推进，游标落盘 `state.json`，中断后凭游标续跑，前端可轮询进度
+- 进度回执：备份按「当前表 + 表内行数」算单表与总百分比；还原按卷算文件与总百分比
 - 表维护：内置 `OPTIMIZE TABLE` / `REPAIR TABLE`
 
 ## 安装
@@ -106,15 +108,66 @@ class BackupController
 Databackup::connection('mysql')->database('your_database')->backup();
 ```
 
+### 分批备份（AJAX 轮询 / 断点续跑）
+
+一次性 `backup()` 适合命令行或小库；大表/大库建议走分批接口，每个 HTTP 批次只推进一步，避免请求超时：
+
+```php
+use think\databackup\facade\Databackup;
+
+// 1. 初始化，拿到游标 state（游标同时落盘到备份集目录 state.json）
+$state = Databackup::startBackup([], true, true, false, 'manual_20261207');
+
+// 2. 前端轮询：每次凭上一次返回的 state 推进一步
+while (!$state['done']) {
+    $state = Databackup::backupStep($state);
+    // $state['progress'] 含：now_table / table_idx / tables_total / done_rows /
+    // current_done / total_rows / table_percent / total_percent / volume
+}
+
+// 3. 全部完成后生成 manifest
+$manifest = Databackup::finalizeBackup($state);
+
+// 中断后凭备份集名从磁盘游标恢复续跑
+$state = Databackup::loadBackupState('manual_20261207');
+```
+
+### 分批还原（AJAX 轮询 / 断点续跑）
+
+```php
+// 1. 初始化还原
+$state = Databackup::startRestore('manual_20261207', true, true);
+
+// 2. 轮询推进，每批默认 200 条语句；可传第二个参数调小批次
+while (!$state['done']) {
+    $state = Databackup::restoreStep($state, 200);
+    // $state['progress'] 含：now_file / file_idx / files_total / statements /
+    // inserts / file_percent / total_percent
+}
+```
+
+> 分批接口只提供「步进 + 游标 + 进度回执」，不内置控制器与路由；由宿主项目自行写接口，把 `state` 原样回传给前端、下一轮再带回来即可。
+
+## demo 前端示例
+
+`demo/` 目录提供了基于 **layui 2.13.9** 的对接示例：
+
+- `demo/index.html`：进度条用 `element.progress(filter, percent)`，AJAX 用 layui 自带 `layui.$`（jQuery）轮询备份/还原步进接口；
+- `demo/DatabackupDemoController.php`：后端控制器参考实现（拷贝到宿主项目后按需调整命名空间与路由）。
+
+> 扩展本身不绑定任何后台界面，demo 仅用于本地联调，接口地址在 `index.html` 顶部 `API` 配置处按实际路由修改。
+
 ## 备份集目录结构
 
 ```
 runtime/databackup/
 └── 20261207_120000/
-    ├── manifest.json
+    ├── manifest.json      # 备份完成后生成的清单
+    ├── state.json         # 备份游标（完成并 finalize 后删除）
+    ├── restore_state.json # 还原游标（完成后删除）
     ├── 001.sql
     ├── 002.sql
-    └── 003.sql.gz   # 开启 gzip 时
+    └── 003.sql.gz        # 开启 gzip 时
 ```
 
 ## 环境要求

@@ -93,7 +93,92 @@ class Databackup
     }
 
     /**
-     * 还原备份集
+     * 初始化分批备份（游标落盘，配合 backupStep 轮询）
+     *
+     * @param array<int, string> $tables    表名清单，空数组表示全部表
+     * @param bool               $structure 是否备份结构
+     * @param bool               $data      是否备份数据
+     * @param bool               $gzip      是否压缩
+     * @param string|null        $setName   备份集名
+     * @return array<string, mixed> 初始游标 + 进度
+     */
+    public function startBackup(array $tables = [], bool $structure = true, bool $data = true, bool $gzip = false, ?string $setName = null): array
+    {
+        [$pdo, $dbName] = $this->connect();
+
+        if ($tables === []) {
+            $tables = array_column((new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows()))->listTables(), 'name');
+        }
+
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+
+        try {
+            $state = $backup->startBackup($tables, $structure, $data, $gzip, $setName);
+            $backup->closeVolumeAll();
+            return $state;
+        } finally {
+            $backup->close();
+        }
+    }
+
+    /**
+     * 推进一批备份（凭上一次游标续跑；done=true 后调用 finalizeBackup 取 manifest）
+     *
+     * @param array<string, mixed> $state 游标
+     * @return array<string, mixed> 更新后的游标 + 进度
+     */
+    public function backupStep(array $state): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+
+        try {
+            $state = $backup->stepBackup($state);
+            $backup->closeVolumeAll();
+            return $state;
+        } finally {
+            $backup->close();
+        }
+    }
+
+    /**
+     * 备份完成后生成 manifest
+     *
+     * @param array<string, mixed> $state 完成态游标
+     * @return array<string, mixed> manifest
+     */
+    public function finalizeBackup(array $state): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+
+        try {
+            return $backup->finalizeManifest($state);
+        } finally {
+            $backup->close();
+        }
+    }
+
+    /**
+     * 读取备份游标（断点续跑）
+     *
+     * @param string $setName 备份集名
+     * @return array<string, mixed>
+     */
+    public function loadBackupState(string $setName): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $backup = new Backup($pdo, $dbName, $this->baseDir(), $this->volumeBytes(), $this->batchRows());
+
+        try {
+            return $backup->loadState($setName);
+        } finally {
+            $backup->close();
+        }
+    }
+
+    /**
+     * 还原备份集（一次性跑完）
      *
      * @param string $name      备份集名
      * @param bool   $structure 是否还原结构
@@ -108,6 +193,63 @@ class Databackup
 
         try {
             return $restore->restore($name, $structure, $data);
+        } finally {
+            $restore->close();
+        }
+    }
+
+    /**
+     * 初始化分批还原（游标落盘，配合 restoreStep 轮询）
+     *
+     * @param string $name      备份集名
+     * @param bool   $structure 是否还原结构
+     * @param bool   $data      是否还原数据
+     * @return array<string, mixed> 初始游标 + 进度
+     */
+    public function startRestore(string $name, bool $structure = true, bool $data = true): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $restore = new Restore($pdo, $dbName, $this->baseDir());
+
+        try {
+            return $restore->startRestore($name, $structure, $data);
+        } finally {
+            $restore->close();
+        }
+    }
+
+    /**
+     * 推进一批还原（凭上一次游标续跑）
+     *
+     * @param array<string, mixed> $state 游标
+     * @param int                  $batch 每批执行语句数
+     * @return array<string, mixed> 更新后的游标 + 进度
+     */
+    public function restoreStep(array $state, int $batch = 200): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $restore = new Restore($pdo, $dbName, $this->baseDir());
+
+        try {
+            return $restore->stepRestore($state, $batch);
+        } finally {
+            $restore->close();
+        }
+    }
+
+    /**
+     * 读取还原游标（断点续跑）
+     *
+     * @param string $name 备份集名
+     * @return array<string, mixed>
+     */
+    public function loadRestoreState(string $name): array
+    {
+        [$pdo, $dbName] = $this->connect();
+        $restore = new Restore($pdo, $dbName, $this->baseDir());
+
+        try {
+            return $restore->loadRestoreState($name);
         } finally {
             $restore->close();
         }
