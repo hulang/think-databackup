@@ -398,7 +398,7 @@ class Backup
         $state['volumes'] = $this->volumes;
 
         $manifest = [
-            'tool'                => 'think-databackup 1.1.0',
+            'tool'                => 'think-databackup 1.2.0',
             'name'                => $state['name'],
             'database'            => $state['database'],
             'created_at'          => $state['started_at'],
@@ -627,7 +627,7 @@ class Backup
         $path = $this->currentSetDir . DIRECTORY_SEPARATOR . $file;
 
         $header = sprintf(
-            "-- think-databackup 1.1.0 卷 %d\n-- 数据库: %s  时间: %s\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n\n",
+            "-- think-databackup 1.2.0 卷 %d\n-- 数据库: %s  时间: %s\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n\n",
             $index,
             $this->database,
             date('Y-m-d H:i:s')
